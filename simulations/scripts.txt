@@ -1,0 +1,143 @@
+while read -r sample; do
+    bwa mem -t 8 \
+        -R "@RG\tID:${sample}\tSM:${sample}\tPL:ILLUMINA" \
+        "$REF" \
+        "${sample}20x.r1.fastq.gz" \
+        "${sample}20x.r2.fastq.gz" \
+    | samtools sort -@ 4 \
+        -o "${sample}20x.bam" -
+
+    samtools index "${sample}20x.bam"
+    samtools flagstat "${sample}20x.bam"
+
+done < <(bcftools query -l "$VCF")
+
+for seed in {0..9};do
+  paste bamlist.txt <(grep -v '^#' coverages.txt) |
+  while read bam chr start end numreads covbases coverage meandepth  meanbaseq meanmapq
+  do
+    p=$(awk -v d="$meandepth" 'BEGIN{printf "%.6f", 10/d}')
+    [ "$(echo "$p > 1" | bc -l)" = "1" ] && p=1
+
+    samtools view -@ 5 --subsample $p  --subsample-seed $seed       -b $bam   NC_003070.9:1-1590979       >${bam%.bam}.${seed}smt10x.bam&&samtools index -@ 2 ${bam%.bam}.${seed}smt10x.bam
+  done&
+done
+
+for file in *.bam; do
+    
+    [[ "$file" == *"_15x.bam" || "$file" == *"_10x.bam" || "$file" == *"_4x.bam" ]] && continue
+    
+    basename="${file%20x.bam}"
+
+    samtools view -b -s 42.75 -@ 4 "$file" -o "${basename}_15x.bam"&
+    samtools view -b -s 42.50 -@ 4 "$file" -o "${basename}_10x.bam"&
+    samtools view -b -s 42.20 -@ 4 "$file" -o "${basename}_4x.bam"
+    wait
+    samtools index "${basename}_15x.bam"
+    samtools index "${basename}_10x.bam"
+    samtools index "${basename}_4x.bam"
+done
+
+for pattern in '*20x.bam' '*15x.bam' '*10x.bam' '*4x.bam'; do 
+    prefix="${pattern#\*}"
+     files=( $(printf '%s\n' $pattern | shuf) )
+    	for n in 20 15 10 5; do
+           time ~/bin/angsd/angsd -bam  <(printf "%s\n" "${files[@]:0:n}")  -ref $REF -r chr20:1-1600000 -out "angsd_${prefix%.bam}_${n}" -doSaf 1 -GL 1 -minMapQ 20 -minQ 20 -anc $REF
+        done&
+    
+done
+for file in a*.idx; do         time ~/bin/angsd/misc/realSFS $file -fold 1 > ${file%.saf.idx}.sfs&     done
+
+for file in a*.idx; do
+        time ~/bin/angsd/misc/realSFS saf2theta $file -fold 1 -sfs ${file%.saf.idx}.sfs -outname ${file%.saf.idx}&
+    done
+
+for file in a*as.idx; do
+        time ~/bin/angsd/misc/thetaStat print $file |awk 'NR>1 {print $1, $2, exp($4)}'  >${file%.thetas.idx}.pi&
+    done
+
+
+
+for pattern in '*20x.bam' '*15x.bam' '*10x.bam' '*4x.bam'; do
+
+    files=( $(printf '%s\n' $pattern ) )
+
+
+    for n in 15 10 5 20; do
+        python3 ../numbapithetic.py --pi 1 --t 3 "${files[@]:0:n}" |head -1600000 > "${pattern#\*}_${n}.pi"&
+    done
+done
+###################noref_angsd############
+ANGSD_BIN="$HOME/bin/angsd/angsd"
+
+echo -e "dataset\tn_target\tsites_used\tmean_pi_corrected\tmean_pi_uncorrected" > ./summary_mean_pi.tsv
+
+for pattern in '*20x.bam' '*15x.bam' '*10x.bam' '*4x.bam'; do
+    prefix="${pattern#\*}"
+    prefix="${prefix%.bam}"
+    
+    shopt -s nullglob
+    files=( $pattern )
+    shopt -u nullglob
+    [ ${#files[@]} -eq 0 ] && continue
+
+    mapfile -t shuffled_files < <(printf '%s\n' "${files[@]}" | shuf)
+
+    for n in 20 15 10 5; do
+        if [ ${#shuffled_files[@]} -lt "$n" ]; then
+            echo "Пропуск ${prefix}_${n}: доступно только ${#shuffled_files[@]} файлов"
+            continue
+        fi
+
+        out_base="./angsd_domaf_${prefix}_${n}"
+        bam_list="${out_base}.bamlist"
+        printf "%s\n" "${shuffled_files[@]:0:n}" > "$bam_list"
+
+        min_ind=$(( n / 2 ))
+        [ "$min_ind" -lt 2 ] && min_ind=2
+
+        echo "Расчёт MAF для ${prefix}, n=${n} (32 ядра, -minInd ${min_ind})..."
+
+        "$ANGSD_BIN" \
+            -bam "$bam_list" \
+            -r "chr20:1-1600000" \
+            -out "$out_base" \
+            -P 32 \
+            -GL 1 \
+            -doMajorMinor 1 \
+            -doMaf 1 \
+            -minMapQ 20 \
+            -minQ 20 \
+            -minInd "$min_ind"
+
+        zcat "${out_base}.mafs.gz" | awk -v ds="${prefix}_${n}" -v n_target="$n" -v site_out="${out_base}.site.pi" '
+            BEGIN {
+                print "chromo\tposition\tnInd\tpi_corrected\tpi_uncorrected" > site_out
+            }
+            NR > 1 {
+                p = $5
+                n_ind = $6
+                n_chr = 2 * n_ind
+
+                if (n_chr > 1) {
+                    pi_raw = 2 * p * (1 - p)
+                    pi_corr = (n_chr / (n_chr - 1)) * pi_raw
+
+                    sum_pi_corr += pi_corr
+                    sum_pi_raw += pi_raw
+                    sites++
+
+                    printf "%s\t%s\t%d\t%.8f\t%.8f\n", $1, $2, n_ind, pi_corr, pi_raw > site_out
+                }
+            }
+            END {
+                mean_corr = (sites > 0) ? sum_pi_corr / sites : 0
+                mean_raw  = (sites > 0) ? sum_pi_raw / sites : 0
+                printf "%s\t%d\t%d\t%.8f\t%.8f\n", ds, n_target, sites, mean_corr, mean_raw
+            }
+        ' >> ./summary_mean_pi.tsv
+
+        rm -f "$bam_list" "${out_base}.arg" "${out_base}.mafs.gz"
+    done
+done
+
