@@ -1,0 +1,83 @@
+for FILE in *20x.bam *15x.bam *10x.bam *4x.bam
+do
+java -Xmx600g -Djava.io.tmpdir=./ -jar /usr/local_sbs/GATK/3.8.1/GenomeAnalysisTK.jar \
+-T HaplotypeCaller  -I $FILE  \
+-o ${FILE%.bam}.g.vcf.gz \
+-L chr20:1-1600000 \
+-ERC GVCF \
+ -nct 22 \
+ -R $ref
+done
+
+for FILE in *rt.g.vcf.gz
+do
+java -Xmx600g -Djava.io.tmpdir=./ -jar /usr/local_sbs/GATK/3.8.1/GenomeAnalysisTK.jar \
+-T GenotypeGVCFs\
+    -R GRCh38_full_analysis_set_plus_decoy_hla.fa \
+    -L chr20:1-1600000 \
+    -V $FILE  \
+    -o ${FILE%.g.vcf.gz}.vcf.gz \
+ --includeNonVariantSites
+done
+
+for cov in 20x 15x 10x 4x; do
+
+      files=( "t*${cov}*cf.gz" )
+
+        if (( ${#files[@]} == 0 )); then
+            echo "No files for ${pattern} ${cov}, skipping"
+            continue
+        fi
+
+        echo "Combining  ${cov}: ${#files[@]} files"
+
+        pref="${cov}"
+
+        java -Xmx60g \
+            -Djava.io.tmpdir=./ \
+            -jar /usr/local_sbs/GATK/3.8.1/GenomeAnalysisTK.jar \
+            -T CombineGVCFs \
+            -R $REF \
+            -L chr20:1-1600000 \
+         $(for f in $files; do echo -n "-V $f "; done) \
+            -o "${pref}.cohort.g.vcf.gz" &
+ done 
+
+for FILE in *rt.g.vcf.gz
+do
+java -Xmx600g -Djava.io.tmpdir=./ -jar /usr/local_sbs/GATK/3.8.1/GenomeAnalysisTK.jar \
+-T GenotypeGVCFs\
+    -R $REF \
+    -L chr20:1-1600000 \
+    -V $FILE  \
+    -o ${FILE%.g.vcf.gz}.vcf.gz \
+ --includeNonVariantSites
+done
+
+ bcftools query -l 20x.cohort.vcf.gz> samples.txt
+
+for n in 5 10 15 20; do
+      shuf samples.txt | head -n "$n" |
+        awk -v n="$n"  '{print $1"\t"n}' \
+        > "random_${n}.txt"
+    
+done
+
+
+for depth in 20x 15x 10x 4x; do
+    for n in 5 10 15 20; do
+            pixy \
+                --stats pi \
+                --vcf "${depth}.cohort.vcf.gz" \
+                --populations "random_${n}.txt" \
+                --chromosomes chr20 \
+                --interval_start 1 \
+                --interval_end 1600000 \
+                --window_size 1 \
+                --n_cores 2 \
+                --output_folder "./" \
+                --output_prefix "${depth}_${n}" &
+
+    done
+done
+
